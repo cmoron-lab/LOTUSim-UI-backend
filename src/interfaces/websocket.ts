@@ -42,9 +42,11 @@ export class WebSocketServer {
     private wss: WebSocket.Server;
 
     /**
-     * Maps each connected WebSocket client to a unique identifier (e.g., instance name).
+     * Maps each instance name to its connected WebSocket clients.
+     * Fix local : l'original ne gardait qu'UN client par instance (les suivants
+     * étaient silencieusement ignorés, jamais servis) — candidat PR upstream.
      */
-    private clientNameWsMapping: Map<string, WebSocket>;
+    private clientNameWsMapping: Map<string, Set<WebSocket>>;
     private wsClientNameMapping: Map<WebSocket, string>;
 
     /**
@@ -54,7 +56,7 @@ export class WebSocketServer {
         server: http.Server,
     ) {
         this.wss = new WebSocket.Server({ server });
-        this.clientNameWsMapping = new Map<string, WebSocket>();
+        this.clientNameWsMapping = new Map<string, Set<WebSocket>>();
         this.wsClientNameMapping = new Map<WebSocket, string>();
         console.log(`WebSocket server started.`);
     }
@@ -83,9 +85,14 @@ export class WebSocketServer {
                         return;
                     }
                     else {
-                        if (!this.clientNameWsMapping.get(instanceName)) {
+                        let clients = this.clientNameWsMapping.get(instanceName);
+                        if (!clients) {
+                            clients = new Set<WebSocket>();
+                            this.clientNameWsMapping.set(instanceName, clients);
+                        }
+                        if (!clients.has(ws)) {
                             console.log(`Client connected with instance: ${instanceName}`);
-                            this.clientNameWsMapping.set(instanceName, ws);
+                            clients.add(ws);
                             this.wsClientNameMapping.set(ws, instanceName);
                         }
                     }
@@ -102,7 +109,13 @@ export class WebSocketServer {
 
                 const clientName = this.wsClientNameMapping.get(ws);
                 if (clientName) {
-                    this.clientNameWsMapping.delete(clientName);
+                    const clients = this.clientNameWsMapping.get(clientName);
+                    if (clients) {
+                        clients.delete(ws);
+                        if (clients.size === 0) {
+                            this.clientNameWsMapping.delete(clientName);
+                        }
+                    }
                     console.log('Reason for closure:', `${clientName} has left.`);
                 } else {
                     console.log('Reason for closure: Unknown client disconnected.');
@@ -126,7 +139,7 @@ export class WebSocketServer {
      * Each client receives position data for the vessels in the instance they are associated with.
      */
     private broadcastVesselData(): void {
-        this.clientNameWsMapping.forEach((ws, clientName) => {
+        this.clientNameWsMapping.forEach((clients, clientName) => {
             const vesselMap = rosInstances.getInstanceVesselMap(clientName);
 
             if (vesselMap) {
@@ -138,11 +151,14 @@ export class WebSocketServer {
                         heading: position.heading
                     }
                 }));
-                if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify(jsonArray, null, 2));
-                } else {
-                    console.log(`websocket close`);
-                }
+                const payload = JSON.stringify(jsonArray, null, 2);
+                clients.forEach((ws) => {
+                    if (ws.readyState === WebSocket.OPEN) {
+                        ws.send(payload);
+                    } else {
+                        console.log(`websocket close`);
+                    }
+                });
             }
             else {
                 console.log(`No vessel data found for client: ${clientName}`);
