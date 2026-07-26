@@ -1,0 +1,9 @@
+This is a Node project, not a colcon package.
+
+The LOTUSim launcher expects this repository at $LOTUSIM_WS/src/<name>, which is
+inside a colcon workspace. Without this marker colcon crawls node_modules and picks
+up the CMake-based native addons in there (nan, bare-fs, bare-path, bare-url) as
+workspace packages, then tries to build them.
+
+colcon stops at any directory holding a file with this name; the contents are
+ignored, so this text is only here to explain itself.
