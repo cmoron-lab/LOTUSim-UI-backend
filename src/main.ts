@@ -17,7 +17,9 @@ import { rosInstances } from "./interfaces/ros";
 
   const server = http.createServer(appInstance.getExpressApp());
 
-  const period = 2000;
+  // 2 s is unusably coarse for anything that manoeuvres: a vessel at 0.35 m/s
+  // jumps 70 cm between frames and a tack is invisible. Default unchanged.
+  const period = Number(process.env.WS_BROADCAST_MS) || 2000;
   const wss = new WebSocketServer(server);
   wss.start(period);
 
