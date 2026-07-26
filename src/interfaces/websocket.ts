@@ -41,17 +41,26 @@ export class WebSocketServer {
   private wss: WebSocket.Server;
 
   /**
-   * Maps each connected WebSocket client to a unique identifier (e.g., instance name).
+   * Maps each instance name to every WebSocket client watching that instance.
+   *
+   * A Set, not a single socket: the previous mapping kept one client per instance, so a
+   * second viewer of the same simulation completed its handshake, was registered nowhere,
+   * and then silently never received a frame.
    */
-  private clientNameWsMapping: Map<string, WebSocket>;
+  private clientNameWsMapping: Map<string, Set<WebSocket>>;
   private wsClientNameMapping: Map<WebSocket, string>;
+
+  /**
+   * Handle of the broadcast interval, so that `stop` can clear it.
+   */
+  private broadcastTimer: ReturnType<typeof setInterval> | null = null;
 
   /**
    * Creates a new WebSocket server.
    */
   constructor(server: http.Server) {
     this.wss = new WebSocket.Server({ server });
-    this.clientNameWsMapping = new Map<string, WebSocket>();
+    this.clientNameWsMapping = new Map<string, Set<WebSocket>>();
     this.wsClientNameMapping = new Map<WebSocket, string>();
     console.log(`WebSocket server started.`);
   }
@@ -79,9 +88,14 @@ export class WebSocketServer {
             ws.send('Error: "instance" field must be a string.');
             return;
           } else {
-            if (!this.clientNameWsMapping.get(instanceName)) {
+            let clients = this.clientNameWsMapping.get(instanceName);
+            if (!clients) {
+              clients = new Set<WebSocket>();
+              this.clientNameWsMapping.set(instanceName, clients);
+            }
+            if (!clients.has(ws)) {
               console.log(`Client connected with instance: ${instanceName}`);
-              this.clientNameWsMapping.set(instanceName, ws);
+              clients.add(ws);
               this.wsClientNameMapping.set(ws, instanceName);
             }
           }
@@ -97,7 +111,15 @@ export class WebSocketServer {
 
         const clientName = this.wsClientNameMapping.get(ws);
         if (clientName) {
-          this.clientNameWsMapping.delete(clientName);
+          const clients = this.clientNameWsMapping.get(clientName);
+          if (clients) {
+            clients.delete(ws);
+            // Drop the instance entry once its last viewer leaves, so broadcastVesselData
+            // stops asking ROS for an instance nobody is watching.
+            if (clients.size === 0) {
+              this.clientNameWsMapping.delete(clientName);
+            }
+          }
           console.log("Reason for closure:", `${clientName} has left.`);
         } else {
           console.log("Reason for closure: Unknown client disconnected.");
@@ -112,7 +134,21 @@ export class WebSocketServer {
     });
 
     // Periodically broadcast vessel data to all connected clients
-    setInterval(() => this.broadcastVesselData(), period);
+    this.broadcastTimer = setInterval(() => this.broadcastVesselData(), period);
+  }
+
+  /**
+   * Stops broadcasting and closes the server.
+   *
+   * The broadcast interval otherwise holds the event loop open for the lifetime of the
+   * process, which also leaves no way to shut the server down from a test.
+   */
+  public stop(): void {
+    if (this.broadcastTimer) {
+      clearInterval(this.broadcastTimer);
+      this.broadcastTimer = null;
+    }
+    this.wss.close();
   }
 
   /**
@@ -121,7 +157,7 @@ export class WebSocketServer {
    * Each client receives position data for the vessels in the instance they are associated with.
    */
   private broadcastVesselData(): void {
-    this.clientNameWsMapping.forEach((ws, clientName) => {
+    this.clientNameWsMapping.forEach((clients, clientName) => {
       const vesselPositionMap = rosInstances.getInstancevesselPositionMap(clientName);
 
       if (vesselPositionMap) {
@@ -136,11 +172,15 @@ export class WebSocketServer {
             heading: vesselInfo.heading,
           }),
         );
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(jsonArray, null, 2));
-        } else {
-          console.log(`websocket close`);
-        }
+        // Serialise once, then fan out: every client on this instance gets the same frame.
+        const payload = JSON.stringify(jsonArray, null, 2);
+        clients.forEach((ws) => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(payload);
+          } else {
+            console.log(`websocket close`);
+          }
+        });
       } else {
         console.log(`No vessel data found for client: ${clientName}`);
       }
